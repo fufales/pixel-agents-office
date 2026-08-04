@@ -12,6 +12,7 @@
 import express from 'express';
 import { createServer } from 'node:http';
 import { readFileSync, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -24,7 +25,7 @@ const GATEWAY_WS = process.env.GATEWAY_WS || 'ws://127.0.0.1:18789';
 // visible to every process via /proc/*/environ (argv via ps aux). ───
 function readGatewayToken() {
   const candidates = [
-    '/home/node/.openclaw/openclaw.json',
+    join(homedir(), '.openclaw', 'openclaw.json'),
     process.env.OPENCLAW_HOME ? join(process.env.OPENCLAW_HOME, 'openclaw.json') : null,
     join(__dirname, '../../../../openclaw.json')
   ].filter(Boolean);
@@ -88,13 +89,18 @@ app.get('/pixel-agents/*', (_req, res) => {
 // ─── Browser-facing WebSocket server ───
 const wss = new WebSocketServer({ noServer: true });
 
-// Origin allowlist: only the public tunnel host, localhost dev, and same-origin
+// Origin allowlist: localhost dev + same-origin. Additional trusted origins
+// (e.g. a public tunnel host) can be added via ALLOWED_ORIGIN_SUFFIXES
+// (comma-separated hostname suffixes, e.g. ".example.com").
 function isTrustedOrigin(origin) {
   if (!origin) return true; // non-browser clients (curl/ws CLI) have no Origin header
+  const extraSuffixes = (process.env.ALLOWED_ORIGIN_SUFFIXES || '')
+    .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   try {
     const u = new URL(origin);
-    const host = u.hostname;
-    return host === 'localhost' || host === '127.0.0.1' || host.endsWith('.klooid.com');
+    const host = u.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1'
+      || extraSuffixes.some((s) => host.endsWith(s));
   } catch {
     return false;
   }

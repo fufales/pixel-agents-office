@@ -87,13 +87,7 @@ The event mapper translates v4 gateway stream events into character activity:
 
 ## ☁️ Deployment
 
-The app runs behind a **Cloudflare Tunnel** and is exposed at a public URL with zero DNS changes — the tunnel ingress rule routes `/pixel-agents/*` to `localhost:3400`:
-
-```
-https://<tunnel-hostname>/pixel-agents/
-```
-
-A keepalive cron revives the server (and rebuilds `dist/` if missing) every 5 minutes.
+The server binds to **loopback only** (`127.0.0.1:3400`) by design — nothing is exposed to the network unless you put it behind a reverse proxy, SSH tunnel, or a Cloudflare Tunnel of your own. A keepalive cron can revive the server (and rebuild `dist/` if missing) every few minutes.
 
 ## 🧰 Tech Stack
 
@@ -126,4 +120,4 @@ apps/pixel-agents/
 
 ## 📄 License
 
-Private repository. © 2026.
+MIT © 2026
