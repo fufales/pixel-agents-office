@@ -66,8 +66,26 @@ export default function App() {
     }, 500);
     setTimeout(() => clearInterval(t), 15000);
 
+    // Periodic sync: discover NEW agents/sessions and pull them into the
+    // office so desks fill as more agents come online. Never disturbs
+    // agents already present (hydrateAgents preserves presence).
+    const poll = setInterval(async () => {
+      const c = clientRef.current;
+      if (!c || useOfficeStore.getState().connection !== 'open') return;
+      try {
+        const agentsRes: any = await c.request('agents.list', {});
+        const agents = agentsRes?.agents || agentsRes?.data?.agents || [];
+        const sessRes: any = await c.request('sessions.list', { activeMinutes: 60 * 24 });
+        const sessions = sessRes?.sessions || sessRes?.data?.sessions || sessRes || [];
+        hydrateAgents(agents, sessions);
+      } catch (e) {
+        // transient gateway blip — next poll will retry
+      }
+    }, 30_000);
+
     return () => {
       clearInterval(t);
+      clearInterval(poll);
       engine.destroy();
       client.disconnect();
     };

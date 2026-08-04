@@ -30,10 +30,14 @@ export function HUD({ agents, connection }: { agents: OfficeAgent[]; connection:
           </div>
           <div className="hud-roster">
             {agents.map((a) => (
-              <div key={a.id} className={`roster-item ${a.state}`} title={a.name}>
+              <div key={a.id} className={`roster-item ${a.state} ${a.presence === 'gone' ? 'gone' : ''}`} title={`${a.name} · ${a.presence === 'gone' ? 'out of office' : 'in office'}`}>
                 <span className="roster-emoji">{a.emoji}</span>
                 <span className="roster-name">{a.name}</span>
-                <span className={`roster-led ${a.state}`} />
+                {a.presence === 'gone' ? (
+                  <span className="roster-away">away</span>
+                ) : (
+                  <span className={`roster-led ${a.state}`} />
+                )}
               </div>
             ))}
           </div>

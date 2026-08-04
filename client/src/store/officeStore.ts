@@ -2,6 +2,12 @@ import { create } from 'zustand';
 
 export type AgentState = 'idle' | 'working' | 'thinking' | 'waiting' | 'error';
 
+// Office lifecycle: who is physically in the office right now.
+// - 'present': at a desk (may be working or idling/roaming)
+// - 'leaving': walking out the door (animation in progress)
+// - 'gone': not in the office, but can walk back in on new work
+export type Presence = 'present' | 'leaving' | 'gone';
+
 export interface AgentActivity {
   toolName?: string;
   toolMeta?: string;
@@ -20,6 +26,7 @@ export interface OfficeAgent {
   state: AgentState;
   activity: AgentActivity | null;
   lastActiveAt: number;
+  presence: Presence;       // office lifecycle state
   sessionKey?: string;
   model?: string;
   workspace?: string;
@@ -39,6 +46,7 @@ interface OfficeStore {
   upsertAgent: (a: Partial<OfficeAgent> & { id: string }) => void;
   setActivity: (agentId: string, activity: AgentActivity | null) => void;
   setState: (agentId: string, state: AgentState) => void;
+  setPresence: (agentId: string, presence: Presence) => void;
   selectAgent: (id: string | null) => void;
   addEvent: (e: GatewayEventLog) => void;
   clearEvents: () => void;
@@ -78,6 +86,7 @@ export const useOfficeStore = create<OfficeStore>((set, get) => ({
       state: a.state ?? existing?.state ?? 'idle',
       activity: a.activity !== undefined ? a.activity : existing?.activity ?? null,
       lastActiveAt: a.lastActiveAt ?? existing?.lastActiveAt ?? Date.now(),
+      presence: a.presence ?? existing?.presence ?? 'present',
       sessionKey: a.sessionKey ?? existing?.sessionKey,
       model: a.model ?? existing?.model,
       workspace: a.workspace ?? existing?.workspace,
@@ -90,6 +99,7 @@ export const useOfficeStore = create<OfficeStore>((set, get) => ({
     });
   },
 
+  // Activity + auto-revive: any real work pulls a 'gone' agent back into the office.
   setActivity: (agentId, activity) => set((s) => ({
     agents: {
       ...s.agents,
@@ -98,6 +108,7 @@ export const useOfficeStore = create<OfficeStore>((set, get) => ({
         activity,
         lastActiveAt: Date.now(),
         state: activity ? (activity.bubbleType === 'error' ? 'error' : 'working') : 'idle',
+        presence: activity && s.agents[agentId]?.presence === 'gone' ? 'present' : s.agents[agentId]?.presence ?? 'present',
       },
     },
   })),
@@ -105,7 +116,18 @@ export const useOfficeStore = create<OfficeStore>((set, get) => ({
   setState: (agentId, state) => set((s) => ({
     agents: {
       ...s.agents,
-      [agentId]: { ...s.agents[agentId], state },
+      [agentId]: {
+        ...s.agents[agentId],
+        state,
+        presence: state !== 'idle' && s.agents[agentId]?.presence === 'gone' ? 'present' : s.agents[agentId]?.presence ?? 'present',
+      },
+    },
+  })),
+
+  setPresence: (agentId, presence) => set((s) => ({
+    agents: {
+      ...s.agents,
+      [agentId]: { ...s.agents[agentId], presence },
     },
   })),
 

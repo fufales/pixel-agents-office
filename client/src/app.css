@@ -281,3 +281,7 @@ body {
   0% { transform: scaleX(1); transform-origin: left; opacity: 1; }
   100% { transform: scaleX(0.05); transform-origin: left; opacity: 0.2; }
 }
+
+/* Agent lifecycle: out-of-office dimming in the roster */
+.roster-item.gone { opacity: 0.35; }
+.roster-away { font-size: 9px; text-transform: uppercase; letter-spacing: 0.5px; color: #6b7280; }

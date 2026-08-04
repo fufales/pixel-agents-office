@@ -42,12 +42,23 @@ function jitter(base: number, amount = 20): number {
 
 // Entrance (bottom-left, near the door — aligned with new door position)
 const ENTRANCE = { x: 1.2 * TILE, y: 10.4 * TILE };
+// Exit: just past the door, outside the office — characters vanish here
+const EXIT = { x: 0.4 * TILE, y: 10.9 * TILE };
 
 // Bubble max width = desk pixel width (TILE * 1.6)
 const DESK_PX_WIDTH = TILE * 1.6; // ~102.4px — bubbles must not exceed this
 
 // Minimum idle time before agent can roam/gather/converse (ms)
-const MIN_IDLE_MS = 20_000; // 20 seconds after work
+const MIN_IDLE_MS = 8_000; // 8 seconds after work — office feels alive
+
+// Idle time before an agent walks out of the office (can come back on new work)
+const IDLE_EXIT_MS = 60_000; // 60s idle → leave; tunable
+
+// Watchdog cadence: full self-heal sweep every N seconds
+const WATCHDOG_EVERY_MS = 5_000;
+
+// Stuck-walking threshold: if a walk makes no progress for this long, force-reset
+const WALK_STUCK_MS = 15_000;
 
 // Overflow standing positions near a desk (slot 1 = left, slot 2 = right)
 const OVERFLOW_OFFSETS = [
@@ -113,6 +124,9 @@ interface CharacterAnim {
   gatherTimer: number;         // countdown to next emoji turn
   gatherStep: number;          // current round
   gatherEmoji: string;         // my emoji for this round
+  departing: boolean;          // walking out the door (lifecycle exit)
+  _walkStartedAt: number;      // timestamp when the current walk began (watchdog)
+  _lastForcedAction: number;   // timestamp of last forced idle action (watchdog)
 }
 
 export class OfficeEngine {
@@ -129,6 +143,7 @@ export class OfficeEngine {
   private gatherScanTimer = 0;
   private roamTimer = 0;
   private monitorScroll = 0;
+  private watchdogTimer = 0;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -211,7 +226,16 @@ export class OfficeEngine {
   // ── Update ────────────────────────────────────────────────────────────────
   private update(dt: number) {
     const store = useOfficeStore.getState();
-    const agents = Object.values(store.agents);
+    // Only agents physically in the office are animated. 'gone' agents are
+    // out of the scene (roster only) until new work pulls them back in.
+    const agents = Object.values(store.agents).filter((a) => a.presence !== 'gone');
+
+    // Watchdog: self-healing sweep so nobody ever freezes
+    this.watchdogTimer -= dt;
+    if (this.watchdogTimer <= 0) {
+      this.watchdogTimer = WATCHDOG_EVERY_MS / 1000;
+      this.watchdogCheck();
+    }
 
     // Assign desks + slots: first 8 agents get their own desk (slot 0 = seated),
     // extra agents become overflow (slot 1+) standing around a desk.
@@ -225,7 +249,7 @@ export class OfficeEngine {
       }
     }
 
-    // Ensure a character exists for every agent
+    // Ensure a character exists for every present agent (walks in from the door)
     for (const a of agents) {
       const s = slots.get(a.id);
       if (!s) continue;
@@ -245,6 +269,7 @@ export class OfficeEngine {
           arriving: true, slot: s.slot, deskIdx: s.desk, mirror: false,
           conversation: null, convStep: 0, convTimer: 0, convCooldown: 0, convEmojis: [],
           gathering: false, gatherSlot: 0, gatherLeader: false, gatherTimer: 0, gatherStep: 0, gatherEmoji: '',
+          departing: false, _walkStartedAt: Date.now(), _lastForcedAction: 0,
         };
         this.chars.set(a.id, ch);
       } else {
@@ -254,9 +279,7 @@ export class OfficeEngine {
           ch.deskIdx = s.desk;
           ch.breakSpot = null;
           const seat = this.slotPos(desk, s.slot);
-          ch.targetX = seat.x;
-          ch.targetY = seat.y;
-          ch.walking = true;
+          this.goTo(ch, seat.x, seat.y);
         } else {
           ch.slot = s.slot;
           ch.deskIdx = s.desk;
@@ -265,9 +288,9 @@ export class OfficeEngine {
       this.updateCharacter(ch, a, dt);
     }
 
-    // Remove characters whose agent disappeared
+    // Remove characters whose agent disappeared or left the office
     for (const [id, ch] of this.chars) {
-      if (!store.agents[id]) this.chars.delete(id);
+      if (!store.agents[id] || store.agents[id].presence === 'gone') this.chars.delete(id);
     }
 
     // Ambient wandering: idle agents stand up and move around the office.
@@ -288,15 +311,11 @@ export class OfficeEngine {
               // Stand up and stretch right behind the desk
               const desk = this.desks[ch.deskIdx];
               const seat = this.seatPos(desk);
-              ch.targetX = jitter(seat.x, 15);
-              ch.targetY = seat.y - TILE * 0.5;
-              ch.walking = true;
+              this.goTo(ch, jitter(seat.x, 15), seat.y - TILE * 0.5);
               ch.roaming = true;
               ch.breakSpot = 'stretch';
             } else if (spot === 'window') {
-              ch.targetX = jitter(WINDOW_SPOT.x * TILE, 30);
-              ch.targetY = WINDOW_SPOT.y * TILE;
-              ch.walking = true;
+              this.goTo(ch, jitter(WINDOW_SPOT.x * TILE, 30), WINDOW_SPOT.y * TILE);
               ch.roaming = true;
               ch.breakSpot = 'window';
             } else if (spot === 'pace') {
@@ -311,9 +330,7 @@ export class OfficeEngine {
               }
               ch.paceWaypoints = wp;
               ch.paceWpIdx = 0;
-              ch.targetX = wp[0].x;
-              ch.targetY = wp[0].y;
-              ch.walking = true;
+              this.goTo(ch, wp[0].x, wp[0].y);
               ch.roaming = true;
               ch.breakSpot = 'pace';
             } else if (spot === 'visit') {
@@ -324,9 +341,7 @@ export class OfficeEngine {
                 const targetCh = this.chars.get(target.id);
                 if (targetCh && !targetCh.walking && targetCh.linger <= 0 && !targetCh.conversation && !targetCh.gathering) {
                   const tSeat = this.slotPos(this.desks[targetCh.deskIdx], targetCh.slot);
-                  ch.targetX = jitter(tSeat.x + 30, 12); // stand beside, not on top
-                  ch.targetY = tSeat.y - 10;
-                  ch.walking = true;
+                  this.goTo(ch, jitter(tSeat.x + 30, 12), tSeat.y - 10); // stand beside, not on top
                   ch.roaming = true;
                   ch.breakSpot = 'visit';
                   // Greet bubble on arrival (set in linger logic)
@@ -334,9 +349,7 @@ export class OfficeEngine {
                   // Fallback: stretch instead
                   const desk = this.desks[ch.deskIdx];
                   const seat = this.seatPos(desk);
-                  ch.targetX = jitter(seat.x, 15);
-                  ch.targetY = seat.y - TILE * 0.5;
-                  ch.walking = true;
+                  this.goTo(ch, jitter(seat.x, 15), seat.y - TILE * 0.5);
                   ch.roaming = true;
                   ch.breakSpot = 'stretch';
                 }
@@ -344,17 +357,13 @@ export class OfficeEngine {
                 // No one to visit, stretch instead
                 const desk = this.desks[ch.deskIdx];
                 const seat = this.seatPos(desk);
-                ch.targetX = jitter(seat.x, 15);
-                ch.targetY = seat.y - TILE * 0.5;
-                ch.walking = true;
+                this.goTo(ch, jitter(seat.x, 15), seat.y - TILE * 0.5);
                 ch.roaming = true;
                 ch.breakSpot = 'stretch';
               }
             } else {
               const p = spot === 'coffee' ? COFFEE : spot === 'water' ? WATER : PLANT1;
-              ch.targetX = jitter(p.x * TILE, 22);
-              ch.targetY = jitter(p.y * TILE, 14);
-              ch.walking = true;
+              this.goTo(ch, jitter(p.x * TILE, 22), jitter(p.y * TILE, 14));
               ch.roaming = true;
               ch.breakSpot = spot;
             }
@@ -381,18 +390,29 @@ export class OfficeEngine {
     this.monitorScroll += dt * 14;
   }
 
-  /** Assign each agent a desk index + slot. First 8 = seated; extras = overflow. */
+  /** Assign each present agent a desk index + slot. First 8 = seated; extras = overflow. */
   private assignSlots(agents: OfficeAgent[]): Map<string, { desk: number; slot: number }> {
     const store = useOfficeStore.getState();
     const map = new Map<string, { desk: number; slot: number }>();
-    // Use store.order for stable assignment, fall back to agent list order
-    const ordered = store.order.length ? store.order : agents.map((a) => a.id);
+    const ids = new Set(agents.map((a) => a.id));
+    // Use store.order for stable assignment, but drop ids that are not present
+    // (left the office) so they never consume a desk slot.
+    const ordered = (store.order.length ? store.order : agents.map((a) => a.id))
+      .filter((id) => ids.has(id));
     for (const a of agents) if (!ordered.includes(a.id)) ordered.push(a.id);
     const DESKS = this.desks.length;
     ordered.forEach((id, i) => {
       map.set(id, { desk: i % DESKS, slot: Math.floor(i / DESKS) });
     });
     return map;
+  }
+
+  /** Set a walk target and (re)arm the stuck-walk watchdog clock. */
+  private goTo(ch: CharacterAnim, x: number, y: number) {
+    ch.targetX = x;
+    ch.targetY = y;
+    ch._walkStartedAt = Date.now();
+    ch.walking = true;
   }
 
   private updateCharacter(ch: CharacterAnim, a: OfficeAgent, dt: number) {
@@ -406,10 +426,43 @@ export class OfficeEngine {
       ch.idleSince = Date.now();
     }
 
+    // ── Lifecycle: idle too long → walk out (infinite loop: new work revives) ──
+    // No need to wait for a seated moment: the leaving block below interrupts
+    // any roam/linger/conversation and heads for the door.
+    if (a.presence === 'present' && a.state === 'idle' && ch.idleSince > 0
+      && Date.now() - ch.idleSince > IDLE_EXIT_MS) {
+      useOfficeStore.getState().setPresence(a.id, 'leaving');
+      ch.departing = true;
+    }
+
+    // ── Lifecycle: leaving → drop everything, head for the door ──────────
+    // Driven by ch.departing (not the store snapshot) so the same-frame
+    // transition works even though `a` is a stale object reference.
+    if (ch.departing) {
+      if (ch.conversation) {
+        const partner = this.chars.get(ch.conversation);
+        if (partner && partner.conversation === ch.agentId) {
+          partner.conversation = null;
+          partner.bubble = null;
+          partner.convCooldown = 5 + Math.random() * 10;
+        }
+        ch.conversation = null;
+        ch.bubble = null;
+      }
+      if (ch.gathering) this.leaveGathering(ch);
+      ch.gathering = false;
+      ch.gatherLeader = false;
+      ch.linger = 0;
+      ch.roaming = false;
+      ch.breakSpot = null;
+      this.goTo(ch, EXIT.x, EXIT.y);
+    }
+
     // ── Force return to desk when work arrives ──────────────────────────
-    // If the agent just started working (not idle), interrupt any non-work activity.
+    // If the agent just started working (not idle), interrupt any non-work
+    // activity — including a walk-out in progress (revived mid-exit).
     const isBusy = a.state !== 'idle' && a.state !== 'error';
-    if (isBusy && (ch.conversation || ch.linger > 0 || ch.gathering)) {
+    if (isBusy && (ch.conversation || ch.linger > 0 || ch.gathering || ch.departing)) {
       // End conversation immediately, notify the partner
       if (ch.conversation) {
         const partner = this.chars.get(ch.conversation);
@@ -431,10 +484,9 @@ export class OfficeEngine {
       if (ch.gathering) {
         this.leaveGathering(ch);
       }
+      ch.departing = false;
       const seat = this.slotPos(this.desks[ch.deskIdx], ch.slot);
-      ch.targetX = seat.x;
-      ch.targetY = seat.y;
-      ch.walking = true;
+      this.goTo(ch, seat.x, seat.y);
       ch.mirror = ch.targetX < ch.x;
     }
 
@@ -460,15 +512,16 @@ export class OfficeEngine {
           // Arrived at desk after walking in from the entrance
           ch.arriving = false;
           ch.state = ch.slot === 0 ? 'sit' : 'stand';
+        } else if (ch.departing) {
+          // Reached the door — leave the office (update loop removes the char)
+          useOfficeStore.getState().setPresence(ch.agentId, 'gone');
         } else if (ch.roaming) {
           // Arrived at break spot -> handle based on break type
           if (ch.breakSpot === 'pace') {
             // Move to next waypoint or go back
             ch.paceWpIdx++;
             if (ch.paceWpIdx < ch.paceWaypoints.length) {
-              ch.targetX = ch.paceWaypoints[ch.paceWpIdx].x;
-              ch.targetY = ch.paceWaypoints[ch.paceWpIdx].y;
-              ch.walking = true;
+              this.goTo(ch, ch.paceWaypoints[ch.paceWpIdx].x, ch.paceWaypoints[ch.paceWpIdx].y);
               // Brief pause at waypoint
               setTimeout(() => { /* keep alive */ }, 1500);
             } else {
@@ -476,9 +529,7 @@ export class OfficeEngine {
               ch.roaming = false;
               ch.breakSpot = null;
               const seat = this.slotPos(this.desks[ch.deskIdx], ch.slot);
-              ch.targetX = seat.x;
-              ch.targetY = seat.y;
-              ch.walking = true;
+              this.goTo(ch, seat.x, seat.y);
             }
           } else {
             ch.roaming = false;
@@ -519,9 +570,7 @@ export class OfficeEngine {
         const s = this.assignSlots([a]).get(a.id)!;
         const desk = this.desks[s.desk];
         const seat = this.slotPos(desk, s.slot);
-        ch.targetX = seat.x;
-        ch.targetY = seat.y;
-        ch.walking = true;
+        this.goTo(ch, seat.x, seat.y);
         ch.breakSpot = null;
       }
       this.updateBubbles(ch, a, dt);
@@ -736,9 +785,7 @@ export class OfficeEngine {
       ch.bubble = null;
       ch.conversation = null;
       if (ch.linger > 0) { ch.linger = 0; ch.roaming = false; ch.breakSpot = null; }
-      ch.targetX = jitter(positions[i].x, 16);
-      ch.targetY = jitter(positions[i].y, 12);
-      ch.walking = true;
+      this.goTo(ch, jitter(positions[i].x, 16), jitter(positions[i].y, 12));
       ch.roaming = false;
     });
     // Store totalRounds in the leader's gatherStep temporarily as metadata
@@ -755,9 +802,7 @@ export class OfficeEngine {
       ch.bubble = null;
       ch.convCooldown = 30 + Math.random() * 30;
       const seat = this.slotPos(this.desks[ch.deskIdx], ch.slot);
-      ch.targetX = seat.x;
-      ch.targetY = seat.y;
-      ch.walking = true;
+      this.goTo(ch, seat.x, seat.y);
       return;
     }
     if (all.some((c) => c.walking)) return;
@@ -793,9 +838,7 @@ export class OfficeEngine {
         c.gatherEmoji = '';
         c.convCooldown = 30 + Math.random() * 30;
         const seat = this.slotPos(this.desks[c.deskIdx], c.slot);
-        c.targetX = seat.x;
-        c.targetY = seat.y;
-        c.walking = true;
+        this.goTo(c, seat.x, seat.y);
       });
       return;
     }
@@ -820,9 +863,124 @@ export class OfficeEngine {
     ch.convCooldown = 5 + Math.random() * 10;
     // Walk back to desk
     const seat = this.slotPos(this.desks[ch.deskIdx], ch.slot);
-    ch.targetX = seat.x;
-    ch.targetY = seat.y;
-    ch.walking = true;
+    this.goTo(ch, seat.x, seat.y);
+  }
+
+  // ── Watchdog: self-healing idle loop ────────────────────────────────────
+  // Guarantees no character ever freezes. Runs every WATCHDOG_EVERY_MS.
+  private watchdogCheck() {
+    const now = Date.now();
+    const store = useOfficeStore.getState();
+    const removals: string[] = [];
+
+    for (const [id, ch] of this.chars) {
+      const agent = store.agents[id];
+      if (!agent || agent.presence === 'gone') { removals.push(id); continue; }
+
+      // 1. Stuck walking (no arrival in WALK_STUCK_MS) → force-resolve.
+      if (ch.walking && now - ch._walkStartedAt > WALK_STUCK_MS) {
+        if (ch.departing) {
+          // Stuck while leaving → just finish the exit
+          removals.push(id);
+          store.setPresence(id, 'gone');
+          console.warn('[watchdog]', id, 'stuck leaving; removed');
+        } else {
+          // Teleport back to desk and resume normal life
+          const seat = this.slotPos(this.desks[ch.deskIdx], ch.slot);
+          ch.x = seat.x; ch.y = seat.y;
+          ch.targetX = seat.x; ch.targetY = seat.y;
+          ch.walking = false; ch.arriving = false; ch.roaming = false;
+          ch.linger = 0; ch.breakSpot = null;
+          ch.paceWaypoints = []; ch.paceWpIdx = 0;
+          ch.state = ch.slot === 0 ? 'sit' : 'stand';
+          ch._walkStartedAt = 0;
+          console.warn('[watchdog]', id, 'stuck walking; teleported to desk');
+        }
+      }
+
+      // 2. Conversation partner vanished → force end.
+      if (ch.conversation) {
+        const partner = this.chars.get(ch.conversation);
+        if (!partner || partner.conversation !== id) {
+          ch.conversation = null;
+          ch.bubble = null;
+          ch.convCooldown = 15;
+          if (!ch.walking) {
+            const seat = this.slotPos(this.desks[ch.deskIdx], ch.slot);
+            this.goTo(ch, seat.x, seat.y);
+          }
+        }
+      }
+
+      // 3. Gathering with too few members → leave.
+      if (ch.gathering) {
+        const count = [...this.chars.values()].filter((c) => c.gathering).length;
+        if (count < 2) this.leaveGathering(ch);
+      }
+
+      // 4. Idle forever with no action → force an idle activity (infinite loop).
+      if (agent.state === 'idle' && !ch.walking && ch.linger <= 0
+        && !ch.conversation && !ch.gathering && !ch.departing && ch.idleSince > 0) {
+        const idleDur = now - ch.idleSince;
+        if (idleDur > 30_000 && now - (ch._lastForcedAction || 0) > 15_000) {
+          this.forceIdleAction(ch);
+          ch._lastForcedAction = now;
+        }
+      }
+    }
+
+    for (const id of removals) this.chars.delete(id);
+  }
+
+  /** Pick a random idle activity so agents NEVER just sit frozen. */
+  private forceIdleAction(ch: CharacterAnim) {
+    const desk = this.desks[ch.deskIdx];
+    const seat = this.slotPos(desk, ch.slot);
+    const actions: (() => void)[] = [
+      // 1. Stretch at desk (quick sprite swap)
+      () => {
+        ch.state = 'type';
+        setTimeout(() => { if (this.chars.has(ch.agentId)) { ch.state = 'sit'; } }, 800);
+      },
+      // 2. Quick coffee run
+      () => { this.goTo(ch, jitter(COFFEE.x * TILE, 22), jitter(COFFEE.y * TILE, 14)); ch.roaming = true; ch.breakSpot = 'coffee'; },
+      // 3. Water cooler
+      () => { this.goTo(ch, jitter(WATER.x * TILE, 22), jitter(WATER.y * TILE, 14)); ch.roaming = true; ch.breakSpot = 'water'; },
+      // 4. Look out the window
+      () => { this.goTo(ch, jitter(WINDOW_SPOT.x * TILE, 30), WINDOW_SPOT.y * TILE); ch.roaming = true; ch.breakSpot = 'window'; },
+      // 5. Pace a small loop around the desk
+      () => {
+        ch.paceWaypoints = [
+          { x: (1.5 + Math.random() * 11) * TILE, y: (2.5 + Math.random() * 7) * TILE },
+          { x: (1.5 + Math.random() * 11) * TILE, y: (2.5 + Math.random() * 7) * TILE },
+        ];
+        ch.paceWpIdx = 0;
+        this.goTo(ch, ch.paceWaypoints[0].x, ch.paceWaypoints[0].y);
+        ch.roaming = true;
+        ch.breakSpot = 'pace';
+      },
+      // 6. Visit a neighbor (if anyone is idle)
+      () => {
+        const others = [...this.chars.values()]
+          .filter((c) => c.agentId !== ch.agentId && !c.walking && c.linger <= 0 && !c.conversation && !c.gathering);
+        if (others.length > 0) {
+          const target = others[Math.floor(Math.random() * others.length)];
+          const tSeat = this.slotPos(this.desks[target.deskIdx], target.slot);
+          this.goTo(ch, jitter(tSeat.x + 30, 12), tSeat.y - 10);
+          ch.roaming = true;
+          ch.breakSpot = 'visit';
+        } else {
+          ch.mirror = !ch.mirror;
+          setTimeout(() => { if (this.chars.has(ch.agentId)) ch.mirror = false; }, 600);
+        }
+      },
+      // 7. Desk fidget (head turn + keyboard tap)
+      () => {
+        ch.mirror = !ch.mirror;
+        setTimeout(() => { if (this.chars.has(ch.agentId)) ch.mirror = false; }, 600);
+      },
+    ];
+    actions[Math.floor(Math.random() * actions.length)]();
   }
 
   private updateBubbles(ch: CharacterAnim, a: OfficeAgent, dt: number) {
@@ -1447,7 +1605,8 @@ export class OfficeEngine {
     const { ctx } = this;
     const store = useOfficeStore.getState();
     const agents = Object.values(store.agents);
-    const active = agents.filter((a) => a.state !== 'idle').length;
+    const present = agents.filter((a) => a.presence !== 'gone');
+    const active = present.filter((a) => a.state !== 'idle').length;
     ctx.fillStyle = 'rgba(13, 17, 23, 0.85)';
     ctx.fillRect(0, 0, w, 34);
     ctx.fillStyle = '#8b949e';
@@ -1457,7 +1616,7 @@ export class OfficeEngine {
     ctx.fillStyle = store.connection === 'open' ? '#3df09b' : '#f5d442';
     ctx.fillText(status, 12, 22);
     ctx.fillStyle = '#8b949e';
-    ctx.fillText(`  ${agents.length} agents · ${active} busy · ${store.totalTokens.toLocaleString()} tokens`, 90, 22);
+    ctx.fillText(`  ${present.length} in office · ${active} busy · ${store.totalTokens.toLocaleString()} tokens`, 90, 22);
     ctx.textAlign = 'right';
     ctx.fillText('READ-ONLY', w - 12, 22);
   }

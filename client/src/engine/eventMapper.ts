@@ -52,8 +52,18 @@ export function processGatewayEvent(event: string, payload: any): string | null 
     const { sessionKey, agentId, stream, data } = payload;
     const id = agentId || (sessionKey && sessionKey.split(':')[1]);
     if (!id || !data) return null;
-    const agent = store.agents[id];
-    if (!agent) return null;
+    let agent = store.agents[id];
+    if (!agent) {
+      // Unknown agent doing real work → pull them into the office (fills desks).
+      // New agents walk in through the door and grab a free desk.
+      store.upsertAgent({ id, name: id, emoji: '🤖', palette: paletteFor(id), presence: 'present' });
+      agent = useOfficeStore.getState().agents[id];
+      if (!agent) return null;
+    }
+    if (agent.presence === 'gone') {
+      // Any work revives a departed agent (infinite loop: leave → come back)
+      store.setPresence(id, 'present');
+    }
 
     if (stream === 'item') {
       const kind = data.kind;
@@ -103,19 +113,28 @@ export function processGatewayEvent(event: string, payload: any): string | null 
   if (event === 'session.observer' || event === 'session.changed') {
     const { sessionKey, agentId, headline, status } = payload || {};
     const id = agentId || (sessionKey && sessionKey.split(':')[1]);
-    if (id && store.agents[id]) {
-      if (headline) {
-        // Detect LLM thinking/processing: use brain emoji instead of thought cloud
-        const isProcessing = /working|sifting|generating|streaming|thinking|processing|reasoning/i.test(headline);
-        store.setActivity(id, {
-          bubbleType: isProcessing ? 'processing' : 'thinking',
-          text: isProcessing ? 'Thinking…' : headline,
-          startedAt: Date.now(),
-        });
-        store.addEvent({ agentId: id, kind: 'session', text: headline, ts: Date.now() });
+    if (id) {
+      if (!store.agents[id]) {
+        // New session for an unknown agent → welcome them into the office
+        store.upsertAgent({ id, name: id, emoji: '🤖', palette: paletteFor(id), presence: 'present' });
+      } else if (store.agents[id].presence === 'gone') {
+        store.setPresence(id, 'present');
       }
-      if (status === 'waiting' || payload?.waiting) {
-        store.setState(id, 'waiting');
+      const agent = store.agents[id];
+      if (agent) {
+        if (headline) {
+          // Detect LLM thinking/processing: use brain emoji instead of thought cloud
+          const isProcessing = /working|sifting|generating|streaming|thinking|processing|reasoning/i.test(headline);
+          store.setActivity(id, {
+            bubbleType: isProcessing ? 'processing' : 'thinking',
+            text: isProcessing ? 'Thinking…' : headline,
+            startedAt: Date.now(),
+          });
+          store.addEvent({ agentId: id, kind: 'session', text: headline, ts: Date.now() });
+        }
+        if (status === 'waiting' || payload?.waiting) {
+          store.setState(id, 'waiting');
+        }
       }
     }
     return id;
@@ -135,6 +154,10 @@ export function processGatewayEvent(event: string, payload: any): string | null 
 
 /**
  * Hydrate the office with agents from agents.list + sessions.list.
+ *
+ * Idempotent: called at boot AND on periodic polls. New agents walk in
+ * (presence defaults to 'present'); known agents keep their current
+ * presence, so a poll never resurrects someone who left the office.
  */
 export function hydrateAgents(agentsList: any[], sessionsList: any[]) {
   const store = useOfficeStore.getState();
