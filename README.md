@@ -11,11 +11,15 @@ A real-time, **read-only** visualization of [OpenClaw](https://github.com/opencl
   - 🟡 `thinking` — pondering with a tilted head
   - 🟠 `waiting` — idle at the desk
   - 🔴 `error` — something went wrong
+- **Animated monitors** — when an agent works, their monitor shows scrolling green terminal text with a blinking cursor (idle monitors stay blue).
+- **Arrival animation** — new agents walk in through the office door and sit at their desk.
+- **Break-spot activities** — idle agents wander to the coffee machine, water cooler, or plants, **linger there for 15–30s** and play an activity animation (sipping coffee, drinking water, admiring the plant) before walking back.
+- **Agent conversations** — idle agents near each other strike up chats: they face each other, gesture, and exchange **emoji speech bubbles** (👋 💡 😂 ☕ …) with a cooldown so it never feels spammy.
+- **Overflow collaboration** — when more agents connect than there are desks, extras stand around occupied desks and type along when the seated agent works.
 - **Thought bubbles** — animated speech/thought bubbles appear above characters when they run tools, read files, or finish tasks (fade + bob + typing dots).
-- **Ambient life** — idle agents wander to the coffee machine, water cooler, or plants, then walk back to their own chair.
-- **Interactive HUD** — click any character to open a read-only session panel (agent, session, activity history). Click to select; Esc to dismiss.
+- **Interactive HUD** — click any character to open a read-only session panel (agent, session, activity history). Minimizable panel. Click to select; Esc to dismiss.
 - **Office ambience** — day/night windows, coffee steam, server rack with blinking LEDs, wall clock, potted plants.
-- **Procedural pixel sprites** — 100% original, generated in code (16×16 pixel matrices, 10 color palettes). No external assets, no license issues.
+- **Procedural pixel sprites** — 100% original, generated in code (16×16 pixel matrices, 10 color palettes, 13+ states incl. drink/water/look/chat). No external assets, no license issues.
 
 ## 🔒 Read-Only by Design
 

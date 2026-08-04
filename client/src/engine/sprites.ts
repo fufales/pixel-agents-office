@@ -235,6 +235,161 @@ const TPL_THINK_UP = [
   '..OO...OO.....',
 ];
 
+// Drinking coffee — side view, mug raised to mouth / lowered
+const TPL_DRINK1 = [
+  '.....OOOO.....',
+  '....OHHHHO....',
+  '....OSSSSO....',
+  '....OSESO.....',
+  '....OSSSSO....',
+  '.....OSSO.....',
+  '....OTTTTO....',
+  '...OTTTTTTO...',
+  '..OTTTTTTTTO..',
+  '...OTTTTTTO...',
+  '..OSS..SSO....',
+  '..OSM..SSO....',
+  '.OSMM.OPPPO....',
+  '...OPPPPPO....',
+  '..OPP.O.PPO...',
+  '..OO...OO.....',
+];
+const TPL_DRINK2 = [
+  '.....OOOO.....',
+  '....OHHHHO....',
+  '....OSSSSO....',
+  '....OSESO.....',
+  '....OSSSSO....',
+  '.....OSSO.....',
+  '....OTTTTO....',
+  '...OTTTTTTO...',
+  '..OTTTTTTTTO..',
+  '...OTTTTTTO...',
+  '...OS..OS.....',
+  '..OSM..OS.....',
+  '.OSMM.OPPPO....',
+  '...OPPPPPO....',
+  '..OPP.O.PPO...',
+  '..OO...OO.....',
+];
+
+// Drinking water — side view, blue cup
+const TPL_WATER1 = [
+  '.....OOOO.....',
+  '....OHHHHO....',
+  '....OSSSSO....',
+  '....OSESO.....',
+  '....OSSSSO....',
+  '.....OSSO.....',
+  '....OTTTTO....',
+  '...OTTTTTTO...',
+  '..OTTTTTTTTO..',
+  '...OTTTTTTO...',
+  '..OSW..SSO....',
+  '..OSW..SSO....',
+  '.OSWW.OPPPO....',
+  '...OPPPPPO....',
+  '..OPP.O.PPO...',
+  '..OO...OO.....',
+];
+const TPL_WATER2 = [
+  '.....OOOO.....',
+  '....OHHHHO....',
+  '....OSSSSO....',
+  '....OSESO.....',
+  '....OSSSSO....',
+  '.....OSSO.....',
+  '....OTTTTO....',
+  '...OTTTTTTO...',
+  '..OTTTTTTTTO..',
+  '...OTTTTTTO...',
+  '...OS..OS.....',
+  '..OSW..OS.....',
+  '.OSWW.OPPPO....',
+  '...OPPPPPO....',
+  '..OPP.O.PPO...',
+  '..OO...OO.....',
+];
+
+// Admiring plant — front view, curious smile / hands up
+const TPL_LOOK1 = [
+  '.....OOOO.....',
+  '....OHHHHO....',
+  '....OSSSSO....',
+  '....O^^^O.....',
+  '....OSSSSO....',
+  '.....OSSO.....',
+  '....OTTTTO....',
+  '...OTTTTTTO...',
+  '..OTTTTTTTTO..',
+  '...OTTTTTTO...',
+  '...OS..OS.....',
+  '.OS....OS.....',
+  '....OPPPO.....',
+  '...OPPPPPO....',
+  '..OPP.O.PPO...',
+  '..OO...OO.....',
+];
+const TPL_LOOK2 = [
+  '.....OOOO.....',
+  '....OHHHHO....',
+  '....OSSSSO....',
+  '....O^^^O.....',
+  '....OSSSSO....',
+  '.....OSSO.....',
+  '....OTTTTO....',
+  '...OTTTTTTO...',
+  '..OTTTTTTTTO..',
+  '...OTTTTTTO...',
+  '..OS....OS....',
+  '.OS......OS...',
+  '....OPPPO.....',
+  '...OPPPPPO....',
+  '..OPP.O.PPO...',
+  '..OO...OO.....',
+];
+
+// Chatting — side view, arm raised in gesture (2 frames)
+const TPL_CHAT1 = [
+  '.....OOOO.....',
+  '....OHHHHO....',
+  '....OSSSSO....',
+  '....OSESO.....',
+  '....OSSSSO....',
+  '.....OSSO.....',
+  '....OTTTTO....',
+  '...OTTTTTTO...',
+  '..OTTTTTTTTO..',
+  '...OTTTTTTO...',
+  '..OSS..SSO....',
+  '.OSS...SSO....',
+  '....OPPPO.....',
+  '...OPPPPPO....',
+  '..OPP.O.PPO...',
+  '..OO...OO.....',
+];
+const TPL_CHAT2 = [
+  '.....OOOO.....',
+  '....OHHHHO....',
+  '....OSSSSO....',
+  '....OSESO.....',
+  '....OSSSSO....',
+  '.....OSSO.....',
+  '....OTTTTO....',
+  '...OTTTTTTO...',
+  '..OTTTTTTTTO..',
+  '...OTTTTTTO...',
+  '.OSS..SSO.....',
+  '.OSS..SSO.....',
+  '....OPPPO.....',
+  '...OPPPPPO....',
+  '..OPP.O.PPO...',
+  '..OO...OO.....',
+];
+
+// Standing (overflow agents) — back view, same as sit without chair
+const TPL_STAND = TPL_SIT;
+
 // ─── Palettes by character ──────────────────────────────────────────────────
 // Each agent gets a distinct shirt color; hair/skin vary.
 
@@ -244,6 +399,9 @@ const BASE = {
   E: '#1a1a2e', // eyes
   B: '#2b2b3d', // shoes/belt
   P: '#3d4a5d', // pants
+  M: '#6b4226', // coffee mug
+  W: '#7fb4e8', // water cup
+  '^': '#1a1a2e', // happy closed eyes
 };
 
 export const CHARACTER_PALETTES: Record<string, Palette> = {
@@ -265,7 +423,7 @@ export const CHARACTER_NAMES = Object.keys(CHARACTER_PALETTES);
 // Frames per direction/state. We build a single offscreen canvas per
 // (palette, state, frame) lazily and cache it.
 
-export type CharState = 'idle' | 'walk' | 'type' | 'think' | 'sit';
+export type CharState = 'idle' | 'walk' | 'type' | 'think' | 'sit' | 'drink' | 'water' | 'look' | 'chat' | 'stand';
 
 const STATE_FRAMES: Record<CharState, PixelMap[]> = {
   idle: [TPL_IDLE_DOWN, TPL_IDLE_SIDE, TPL_IDLE_UP],
@@ -273,6 +431,11 @@ const STATE_FRAMES: Record<CharState, PixelMap[]> = {
   type: [TPL_WORK_UP, TPL_WORK_UP2, TPL_WORK_UP, TPL_WORK_UP2],
   think: [TPL_THINK_UP, TPL_WORK_UP, TPL_THINK_UP, TPL_WORK_UP],
   sit: [TPL_SIT],
+  drink: [TPL_DRINK1, TPL_DRINK2],
+  water: [TPL_WATER1, TPL_WATER2],
+  look: [TPL_LOOK1, TPL_LOOK2],
+  chat: [TPL_CHAT1, TPL_CHAT2],
+  stand: [TPL_STAND],
 };
 
 const cache = new Map<string, HTMLCanvasElement>();

@@ -30,6 +30,27 @@ const PLANT1 = { x: 13.2, y: 2.2 };
 const PLANT2 = { x: 0.6, y: 10.2 };
 const SERVER = { x: 12.6, y: 10.0 };
 
+// Entrance (bottom-left, near the door)
+const ENTRANCE = { x: 1.7 * TILE, y: 10.4 * TILE };
+
+// Overflow standing positions near a desk (slot 1 = left, slot 2 = right)
+const OVERFLOW_OFFSETS = [
+  { dx: -30, dy: -6 },   // slot 1: left of the seated agent
+  { dx: 30, dy: -6 },    // slot 2: right of the seated agent
+  { dx: -30, dy: -52 },  // slot 3: behind-left (standing near desk edge)
+  { dx: 30, dy: -52 },   // slot 4: behind-right
+];
+
+// Chat emoji pool (office/tech-appropriate)
+const CHAT_EMOJIS = ['👋', '💬', '🤔', '😂', '🫡', '🤝', '💡', '🔥', '☕', '✅', '🚀', '🐛', '💻', '🎉', '😎', '🧠', '👀', '⚡', '🗿', '🙃'];
+
+// Break spot activity config: state per spot + linger duration range
+const BREAK_ACTIVITY: Record<string, { state: CharState; lingerMin: number; lingerMax: number }> = {
+  coffee: { state: 'drink', lingerMin: 12, lingerMax: 28 },
+  water: { state: 'water', lingerMin: 8, lingerMax: 18 },
+  plant: { state: 'look', lingerMin: 10, lingerMax: 22 },
+};
+
 export interface Bubble {
   agentId: string;
   type: NonNullable<AgentActivity['bubbleType']>;
@@ -51,6 +72,17 @@ interface CharacterAnim {
   bubbleStack: Bubble[];
   sitBlink: number;
   roaming: boolean;            // walking to/from a break spot
+  breakSpot: string | null;    // 'coffee' | 'water' | 'plant'
+  linger: number;              // seconds remaining at break spot (0 = not lingering)
+  arriving: boolean;           // walked in from entrance, still on the way
+  slot: number;                // 0 = seated, 1+ = overflow standing
+  deskIdx: number;             // desk index assigned
+  mirror: boolean;             // flip sprite horizontally (facing left)
+  conversation: string | null; // partner agentId
+  convStep: number;
+  convTimer: number;
+  convCooldown: number;        // seconds until eligible to chat again
+  convEmojis: string[];        // queued emoji exchanges
 }
 
 export class OfficeEngine {
@@ -63,6 +95,9 @@ export class OfficeEngine {
   private officeCanvas: HTMLCanvasElement | null = null;
   private destroyed = false;
   private desks: Desk[] = [];
+  private convScanTimer = 0;
+  private roamTimer = 0;
+  private monitorScroll = 0;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -134,30 +169,63 @@ export class OfficeEngine {
     return { x: (desk.x + 0.6) * TILE, y: (desk.y + 1.45) * TILE };
   }
 
+  /** Position for a given slot at a desk (0 = seated, 1+ = overflow standing) */
+  private slotPos(desk: Desk, slot: number): { x: number; y: number } {
+    if (slot <= 0) return this.seatPos(desk);
+    const seat = this.seatPos(desk);
+    const off = OVERFLOW_OFFSETS[(slot - 1) % OVERFLOW_OFFSETS.length];
+    return { x: seat.x + off.dx, y: seat.y + off.dy };
+  }
+
   // ── Update ────────────────────────────────────────────────────────────────
   private update(dt: number) {
     const store = useOfficeStore.getState();
     const agents = Object.values(store.agents);
 
-    // Map agent -> desk
+    // Assign desks + slots: first 8 agents get their own desk (slot 0 = seated),
+    // extra agents become overflow (slot 1+) standing around a desk.
+    const slots = this.assignSlots(agents);
     for (const d of this.desks) d.agentId = null;
     for (const a of agents) {
-      const d = this.desks[a.desk % this.desks.length];
-      if (d) d.agentId = a.id;
+      const s = slots.get(a.id);
+      if (s && s.slot === 0) {
+        const d = this.desks[s.desk];
+        if (d) d.agentId = a.id;
+      }
     }
 
     // Ensure a character exists for every agent
     for (const a of agents) {
+      const s = slots.get(a.id);
+      if (!s) continue;
+      const desk = this.desks[s.desk];
       let ch = this.chars.get(a.id);
       if (!ch) {
-        const desk = this.desks[a.desk % this.desks.length];
-        const seat = this.seatPos(desk);
+        const seat = this.slotPos(desk, s.slot);
         ch = {
-          agentId: a.id, x: seat.x, y: seat.y, targetX: seat.x, targetY: seat.y,
-          state: 'sit', frame: 0, frameTimer: 0, walking: false,
-          bubble: null, bubbleStack: [], sitBlink: Math.random() * 3, roaming: false,
+          agentId: a.id, x: ENTRANCE.x, y: ENTRANCE.y,
+          targetX: seat.x, targetY: seat.y,
+          state: 'walk', frame: 0, frameTimer: 0, walking: true,
+          bubble: null, bubbleStack: [], sitBlink: Math.random() * 3,
+          roaming: false, breakSpot: null, linger: 0,
+          arriving: true, slot: s.slot, deskIdx: s.desk, mirror: false,
+          conversation: null, convStep: 0, convTimer: 0, convCooldown: 0, convEmojis: [],
         };
         this.chars.set(a.id, ch);
+      } else {
+        // Keep slot updated; if the slot changed (agents joined/left), reposition
+        if (ch.slot !== s.slot && !ch.walking && !ch.arriving && !ch.conversation && ch.linger <= 0) {
+          ch.slot = s.slot;
+          ch.deskIdx = s.desk;
+          ch.breakSpot = null;
+          const seat = this.slotPos(desk, s.slot);
+          ch.targetX = seat.x;
+          ch.targetY = seat.y;
+          ch.walking = true;
+        } else {
+          ch.slot = s.slot;
+          ch.deskIdx = s.desk;
+        }
       }
       this.updateCharacter(ch, a, dt);
     }
@@ -167,27 +235,66 @@ export class OfficeEngine {
       if (!store.agents[id]) this.chars.delete(id);
     }
 
-    // Ambient wandering: idle agents occasionally walk to coffee/water
-    if (Math.random() < 0.004) {
-      const idle = agents.filter((a) => a.state === 'idle');
-      if (idle.length) {
-        const a = idle[Math.floor(Math.random() * idle.length)];
-        const ch = this.chars.get(a.id);
-        if (ch && !ch.walking) {
-          const spot = [COFFEE, WATER, PLANT1][Math.floor(Math.random() * 3)];
-          ch.targetX = spot.x * TILE;
-          ch.targetY = spot.y * TILE;
-          ch.walking = true;
-          ch.roaming = true;
+    // Ambient wandering: idle agents occasionally walk to coffee/water/plant.
+    // Throttled: one roll every ~2.5s, ~35% chance each roll -> a break roughly
+    // every 10-40s per office, so agents stay seated most of the time.
+    this.roamTimer -= dt;
+    if (this.roamTimer <= 0) {
+      this.roamTimer = 2.5;
+      if (Math.random() < 0.35) {
+        const idle = agents.filter((a) => a.state === 'idle');
+        if (idle.length) {
+          const a = idle[Math.floor(Math.random() * idle.length)];
+          const ch = this.chars.get(a.id);
+          if (ch && !ch.walking && !ch.linger && !ch.conversation) {
+            const spots = ['coffee', 'water', 'plant'];
+            const spot = spots[Math.floor(Math.random() * spots.length)];
+            const p = spot === 'coffee' ? COFFEE : spot === 'water' ? WATER : PLANT1;
+            ch.targetX = p.x * TILE;
+            ch.targetY = p.y * TILE;
+            ch.walking = true;
+            ch.roaming = true;
+            ch.breakSpot = spot;
+          }
         }
       }
     }
+
+    // Conversation scan (every ~6s)
+    this.convScanTimer -= dt;
+    if (this.convScanTimer <= 0) {
+      this.convScanTimer = 6;
+      this.scanForConversations();
+    }
+
+    // Monitor scroll animation
+    this.monitorScroll += dt * 14;
+  }
+
+  /** Assign each agent a desk index + slot. First 8 = seated; extras = overflow. */
+  private assignSlots(agents: OfficeAgent[]): Map<string, { desk: number; slot: number }> {
+    const store = useOfficeStore.getState();
+    const map = new Map<string, { desk: number; slot: number }>();
+    // Use store.order for stable assignment, fall back to agent list order
+    const ordered = store.order.length ? store.order : agents.map((a) => a.id);
+    for (const a of agents) if (!ordered.includes(a.id)) ordered.push(a.id);
+    const DESKS = this.desks.length;
+    ordered.forEach((id, i) => {
+      map.set(id, { desk: i % DESKS, slot: Math.floor(i / DESKS) });
+    });
+    return map;
   }
 
   private updateCharacter(ch: CharacterAnim, a: OfficeAgent, dt: number) {
     ch.frameTimer += dt;
+    if (ch.convCooldown > 0) ch.convCooldown -= dt;
 
-    // Walking movement
+    // Conversation state machine (takes priority over desk/break logic)
+    if (ch.conversation) {
+      this.updateConversation(ch, dt);
+    }
+
+    // Walking movement (arrival walk-in, break spot trips, overflow repositioning)
     if (ch.walking) {
       const dx = ch.targetX - ch.x;
       const dy = ch.targetY - ch.y;
@@ -195,50 +302,186 @@ export class OfficeEngine {
       const speed = 120; // px/s
       if (dist < 4) {
         ch.walking = false;
-        if (ch.roaming) {
-          // arrived at break spot -> go back to seat
+        if (ch.arriving) {
+          // Arrived at desk after walking in from the entrance
+          ch.arriving = false;
+          ch.state = ch.slot === 0 ? 'sit' : 'stand';
+        } else if (ch.roaming) {
+          // Arrived at break spot -> linger + activity animation
           ch.roaming = false;
-          const desk = this.desks[a.desk % this.desks.length];
-          const seat = this.seatPos(desk);
-          ch.targetX = seat.x;
-          ch.targetY = seat.y;
-          ch.walking = true;
+          const cfg = BREAK_ACTIVITY[ch.breakSpot ?? 'coffee'] ?? BREAK_ACTIVITY.coffee;
+          ch.linger = cfg.lingerMin + Math.random() * (cfg.lingerMax - cfg.lingerMin);
+          ch.state = cfg.state;
         } else {
-          ch.state = 'sit';
+          // Arrived back at desk
+          ch.state = ch.slot === 0 ? 'sit' : 'stand';
         }
       } else {
         ch.x += (dx / dist) * speed * dt;
         ch.y += (dy / dist) * speed * dt;
         ch.state = 'walk';
+        ch.mirror = dx < 0;
         if (ch.frameTimer > 0.15) { ch.frameTimer = 0; ch.frame++; }
       }
-    } else {
-      // State from activity — sitting at the desk facing the monitor
-      const act = a.activity;
-      if (a.state === 'waiting') {
-        ch.state = 'think';
-      } else if (act?.bubbleType === 'tool') {
-        ch.state = 'type';      // typing away at the keyboard (back view)
-      } else if (act?.bubbleType === 'thinking') {
-        ch.state = 'think';     // pondering (back view, head tilted)
-      } else if (act?.bubbleType === 'result' || act?.bubbleType === 'error') {
-        ch.state = 'sit';
-      } else {
-        ch.state = 'sit';
+      this.updateBubbles(ch, a, dt);
+      return;
+    }
+
+    // Lingering at a break spot: play the activity animation, then go back
+    if (ch.linger > 0) {
+      ch.linger -= dt;
+      const cfg = BREAK_ACTIVITY[ch.breakSpot ?? 'coffee'] ?? BREAK_ACTIVITY.coffee;
+      ch.state = cfg.state;
+      if (ch.frameTimer > 0.5) { ch.frameTimer = 0; ch.frame++; }
+      if (ch.linger <= 0) {
+        // Go back to the desk
+        const s = this.assignSlots([a]).get(a.id)!;
+        const desk = this.desks[s.desk];
+        const seat = this.slotPos(desk, s.slot);
+        ch.targetX = seat.x;
+        ch.targetY = seat.y;
+        ch.walking = true;
+        ch.breakSpot = null;
       }
-      // Animate frames
-      if (ch.state === 'type' || ch.state === 'think') {
+      this.updateBubbles(ch, a, dt);
+      return;
+    }
+
+    // In conversation: show chat sprite, face partner
+    if (ch.conversation) {
+      const partner = this.chars.get(ch.conversation);
+      ch.state = 'chat';
+      ch.mirror = partner ? partner.x < ch.x : ch.mirror;
+      if (ch.frameTimer > 0.25) { ch.frameTimer = 0; ch.frame++; }
+      this.updateBubbles(ch, a, dt);
+      return;
+    }
+
+    // State from activity — sitting at the desk facing the monitor
+    const act = a.activity;
+    if (ch.slot !== 0) {
+      // Overflow agent: stand near the desk; type along when the desk is busy
+      ch.state = 'stand';
+      const primary = this.desks[ch.deskIdx]?.agentId;
+      const pa = primary ? useOfficeStore.getState().agents[primary] : null;
+      if (pa && (pa.state === 'working' || pa.state === 'thinking')) {
+        ch.state = 'type';
         if (ch.frameTimer > 0.35) { ch.frameTimer = 0; ch.frame++; }
-      } else if (ch.state === 'idle') {
-        if (ch.frameTimer > 0.5) { ch.frameTimer = 0; ch.frame++; }
       }
+    } else if (a.state === 'waiting') {
+      ch.state = 'think';
+    } else if (act?.bubbleType === 'tool') {
+      ch.state = 'type';      // typing away at the keyboard (back view)
+    } else if (act?.bubbleType === 'thinking') {
+      ch.state = 'think';     // pondering (back view, head tilted)
+    } else if (act?.bubbleType === 'result' || act?.bubbleType === 'error') {
+      ch.state = 'sit';
+    } else {
+      ch.state = 'sit';
+    }
+    // Animate frames
+    if (ch.state === 'type' || ch.state === 'think') {
+      if (ch.frameTimer > 0.35) { ch.frameTimer = 0; ch.frame++; }
+    } else if (ch.state === 'idle') {
+      if (ch.frameTimer > 0.5) { ch.frameTimer = 0; ch.frame++; }
     }
 
     // Bubble management
     this.updateBubbles(ch, a, dt);
   }
 
+  /** Small helper: current slot of an agent (0 = seated). */
+  // ── Conversation system ───────────────────────────────────────────────────
+  private scanForConversations() {
+    const store = useOfficeStore.getState();
+    const chars = [...this.chars.values()];
+    for (let i = 0; i < chars.length; i++) {
+      const a = chars[i];
+      const agentA = store.agents[a.agentId];
+      if (!agentA || agentA.state !== 'idle' || a.walking || a.linger > 0 || a.conversation || a.convCooldown > 0) continue;
+      for (let j = i + 1; j < chars.length; j++) {
+        const b = chars[j];
+        const agentB = store.agents[b.agentId];
+        if (!agentB || agentB.state !== 'idle' || b.walking || b.linger > 0 || b.conversation || b.convCooldown > 0) continue;
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        if (dist < TILE * 3.2) {
+          this.startConversation(a, b);
+          return;
+        }
+      }
+    }
+  }
+
+  private randomEmoji(): string {
+    return CHAT_EMOJIS[Math.floor(Math.random() * CHAT_EMOJIS.length)];
+  }
+
+  /** Start a chat between two idle neighbors. `a` leads the timing. */
+  private startConversation(a: CharacterAnim, b: CharacterAnim) {
+    const exchanges = 1 + Math.floor(Math.random() * 3); // 1-3 emoji exchanges
+    a.conversation = b.agentId;
+    b.conversation = a.agentId;
+    a.convStep = 0;
+    b.convStep = 0;
+    a.convTimer = 1.0;  // a speaks first
+    b.convTimer = 0;
+    a.convCooldown = 0;
+    b.convCooldown = 0;
+    a.convEmojis = Array.from({ length: exchanges }, () => this.randomEmoji());
+    b.convEmojis = Array.from({ length: exchanges }, () => this.randomEmoji());
+    // Show a's first emoji right away
+    a.bubble = { agentId: a.agentId, type: 'idle', text: a.convEmojis[0], createdAt: Date.now(), ttl: 2000, floatOffset: Math.random() * 6.28 };
+  }
+
+  /** Advance the shared conversation clock. Only the leader (who started it) drives steps. */
+  private updateConversation(ch: CharacterAnim, dt: number) {
+    const partner = this.chars.get(ch.conversation!);
+    // If partner vanished or left the convo, wrap up
+    if (!partner || partner.conversation !== ch.agentId) {
+      ch.conversation = null;
+      ch.convCooldown = 30 + Math.random() * 30;
+      return;
+    }
+    // Only the leader advances the shared step counter
+    const leader = ch.agentId < partner.agentId ? ch : partner;
+    if (ch !== leader) {
+      // Non-leader: just expire own bubble, mirror nothing else
+      if (ch.bubble && Date.now() - ch.bubble.createdAt > ch.bubble.ttl) ch.bubble = null;
+      return;
+    }
+    leader.convTimer -= dt;
+    if (leader.convTimer > 0) return;
+    const totalSteps = leader.convEmojis.length * 2;
+    leader.convStep++;
+    if (leader.convStep >= totalSteps) {
+      // Done — both walk away happy
+      ch.conversation = null;
+      partner.conversation = null;
+      ch.convCooldown = 30 + Math.random() * 30;
+      partner.convCooldown = 30 + Math.random() * 30;
+      ch.bubble = null;
+      partner.bubble = null;
+      return;
+    }
+    // Even step -> leader speaks; odd step -> partner speaks
+    const idx = Math.floor(leader.convStep / 2);
+    if (leader.convStep % 2 === 0) {
+      leader.bubble = { agentId: leader.agentId, type: 'idle', text: leader.convEmojis[idx], createdAt: Date.now(), ttl: 2000, floatOffset: Math.random() * 6.28 };
+      partner.bubble = null;
+    } else {
+      partner.bubble = { agentId: partner.agentId, type: 'idle', text: partner.convEmojis[idx], createdAt: Date.now(), ttl: 2000, floatOffset: Math.random() * 6.28 };
+      leader.bubble = null;
+    }
+    leader.convTimer = 1.2 + Math.random() * 0.6;
+  }
+
   private updateBubbles(ch: CharacterAnim, a: OfficeAgent, dt: number) {
+    // During a conversation, emoji bubbles are managed by the chat system —
+    // activity bubbles must not clobber them.
+    if (ch.conversation) {
+      // Let the chat system own the bubble entirely
+      return;
+    }
     const act = a.activity;
     // Create/replace bubble from activity
     if (act && act.bubbleType && act.text) {
@@ -298,6 +541,7 @@ export class OfficeEngine {
     ctx.scale(scale, scale);
 
     this.drawOffice();
+    this.drawMonitorScreens();
     this.drawCharacters();
     this.drawBubbles();
     this.drawForeground();
@@ -312,6 +556,70 @@ export class OfficeEngine {
     const { ctx } = this;
     if (!this.officeCanvas) this.officeCanvas = this.buildOfficeCanvas();
     ctx.drawImage(this.officeCanvas, 0, 0);
+  }
+
+  /** Animated monitor screens: idle = blue, working = scrolling terminal text. */
+  private drawMonitorScreens() {
+    const { ctx } = this;
+    const store = useOfficeStore.getState();
+    for (const d of this.desks) {
+      const x = d.x * TILE;
+      const y = d.y * TILE;
+      const sx = x + TILE * 0.35 + 5;
+      const sy = y + 15;
+      const sw = TILE * 0.9 - 10;
+      const sh = TILE * 0.4 - 5;
+      const agent = d.agentId ? store.agents[d.agentId] : null;
+      const busy = !!agent && (agent.state === 'working' || agent.state === 'thinking');
+
+      if (!busy) {
+        // Idle monitor: soft blue
+        ctx.fillStyle = '#3b82f6';
+        ctx.fillRect(sx, sy, sw, sh);
+        continue;
+      }
+
+      // Busy: scrolling terminal lines (green on dark)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(sx, sy, sw, sh);
+      ctx.clip();
+      ctx.fillStyle = '#0a0f18';
+      ctx.fillRect(sx, sy, sw, sh);
+      ctx.font = '9px monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      const lines = [
+        '> npm run build',
+        '✓ built in 1.02s',
+        '> node index.mjs',
+        'watching 4 agents...',
+        '> git push origin main',
+        '✓ 1 file changed',
+        '> openclaw status',
+        '● gateway online',
+      ];
+      const lineH = 11;
+      const off = this.monitorScroll % (lines.length * lineH);
+      ctx.fillStyle = 'rgba(61, 240, 155, 0.85)';
+      for (let i = 0; i <= lines.length; i++) {
+        const idx = (Math.floor(this.monitorScroll / (lines.length * lineH)) + i) % lines.length;
+        const ly = sy + sh - lineH - off + i * lineH;
+        ctx.fillText(lines[idx], sx + 4, ly);
+      }
+      // blinking cursor
+      if (Math.floor(this.time * 2) % 2 === 0) {
+        ctx.fillStyle = '#3df09b';
+        ctx.fillRect(sx + 4, sy + sh - lineH + 1, 5, 8);
+      }
+      // green glow
+      ctx.shadowColor = 'rgba(61, 240, 155, 0.5)';
+      ctx.shadowBlur = 10;
+      ctx.strokeStyle = 'rgba(61, 240, 155, 0.6)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(sx - 1, sy - 1, sw + 2, sh + 2);
+      ctx.restore();
+    }
   }
 
   /** Pre-render static office to an offscreen canvas (drawn once) */
@@ -416,19 +724,10 @@ export class OfficeEngine {
     g.fillRect(x + 6, y + TILE * 0.9, 10, TILE * 0.35);
     g.fillRect(x + TILE * 1.6 - 16, y + TILE * 0.9, 10, TILE * 0.35);
 
-    // Monitor (with glow when agent busy) — faces DOWN toward the seated agent
+    // Monitor bezel only (screen content animates per-frame in drawMonitorScreens)
     const agent = d.agentId ? useOfficeStore.getState().agents[d.agentId] : null;
-    const busy = agent?.state === 'working' || agent?.state === 'thinking';
     g.fillStyle = '#1c1c28';
     g.fillRect(x + TILE * 0.35, y + 10, TILE * 0.9, TILE * 0.5);
-    g.fillStyle = busy ? '#3df09b' : '#3b82f6';
-    g.fillRect(x + TILE * 0.35 + 5, y + 15, TILE * 0.9 - 10, TILE * 0.4 - 5);
-    if (busy) {
-      g.shadowColor = '#3df09b';
-      g.shadowBlur = 12;
-      g.fillRect(x + TILE * 0.35 + 5, y + 15, TILE * 0.9 - 10, TILE * 0.4 - 5);
-      g.shadowBlur = 0;
-    }
     // Monitor stand
     g.fillStyle = '#444';
     g.fillRect(x + TILE * 0.75, y + TILE * 0.5 + 4, 8, 12);
@@ -566,6 +865,13 @@ export class OfficeEngine {
       const sprite = getSpriteFrame(palette, ch.state, ch.frame);
       const px = ch.x - SPRITE_RENDER / 2;
       const py = ch.y - SPRITE_RENDER + 8; // feet anchor
+
+      ctx.save();
+      if (ch.mirror) {
+        ctx.translate(ch.x, 0);
+        ctx.scale(-1, 1);
+        ctx.translate(-ch.x, 0);
+      }
       ctx.drawImage(sprite, px, py);
 
       // selection highlight
@@ -575,6 +881,7 @@ export class OfficeEngine {
         ctx.lineWidth = 2;
         ctx.strokeRect(px - 3, py - 3, SPRITE_RENDER + 6, SPRITE_RENDER + 6);
       }
+      ctx.restore();
     }
   }
 
@@ -603,7 +910,34 @@ export class OfficeEngine {
       ctx.save();
       ctx.globalAlpha = alpha;
 
-      if (bubble.type === 'thinking' || bubble.type === 'idle') {
+      const isChat = !!ch.conversation && /\p{Extended_Pictographic}/u.test(bubble.text);
+
+      if (isChat) {
+        // chat speech bubble: round, white-ish, big emoji
+        const cw = 44;
+        const chh = 40;
+        this.roundRect(ctx, bx - cw / 2, by - chh, cw, chh, 14);
+        ctx.fillStyle = 'rgba(240, 244, 255, 0.96)';
+        ctx.fill();
+        ctx.strokeStyle = '#8b5cf6';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        // stem
+        ctx.beginPath();
+        ctx.moveTo(bx - 6, by + chh - 3);
+        ctx.lineTo(bx + 6, by + chh - 3);
+        ctx.lineTo(bx, by + chh + 7);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(240, 244, 255, 0.96)';
+        ctx.fill();
+        ctx.strokeStyle = '#8b5cf6';
+        ctx.stroke();
+        // emoji text
+        ctx.font = '22px "Segoe UI Emoji", "Apple Color Emoji", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(bubble.text, bx, by - chh / 2 + 2);
+      } else if (bubble.type === 'thinking' || bubble.type === 'idle') {
         // thought cloud: rounded pill + tail circles
         this.roundRect(ctx, bx - bw / 2, by - bh, bw, bh, 12);
         ctx.fillStyle = 'rgba(20, 22, 34, 0.92)';
