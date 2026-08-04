@@ -62,7 +62,14 @@ export function processGatewayEvent(event: string, payload: any): string | null 
       const status = data.status;
       const meta = data.meta || data.title || '';
 
-      if (kind === 'tool' || kind === 'command' || kind === 'function') {
+      if (kind === 'thinking' || kind === 'message' || kind === 'assistant') {
+        // LLM is streaming/thinking — show brain emoji
+        if (phase === 'start' || !phase) {
+          store.setActivity(id, { bubbleType: 'processing', text: 'Thinking…', startedAt: Date.now() });
+        } else if (phase === 'end') {
+          store.setActivity(id, null);
+        }
+      } else if (kind === 'tool' || kind === 'command' || kind === 'function') {
         if (phase === 'start' || status === 'running') {
           store.setActivity(id, toolBubble(toolName, meta));
           store.addEvent({ agentId: id, kind: 'tool', text: `🔧 ${toolName}`, ts: Date.now() });
@@ -98,7 +105,13 @@ export function processGatewayEvent(event: string, payload: any): string | null 
     const id = agentId || (sessionKey && sessionKey.split(':')[1]);
     if (id && store.agents[id]) {
       if (headline) {
-        store.setActivity(id, { bubbleType: 'thinking', text: headline, startedAt: Date.now() });
+        // Detect LLM thinking/processing: use brain emoji instead of thought cloud
+        const isProcessing = /working|sifting|generating|streaming|thinking|processing|reasoning/i.test(headline);
+        store.setActivity(id, {
+          bubbleType: isProcessing ? 'processing' : 'thinking',
+          text: isProcessing ? 'Thinking…' : headline,
+          startedAt: Date.now(),
+        });
         store.addEvent({ agentId: id, kind: 'session', text: headline, ts: Date.now() });
       }
       if (status === 'waiting' || payload?.waiting) {

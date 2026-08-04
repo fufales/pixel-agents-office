@@ -7,7 +7,7 @@ export interface AgentActivity {
   toolMeta?: string;
   startedAt?: number;
   text?: string;      // bubble text
-  bubbleType?: 'tool' | 'thinking' | 'result' | 'error' | 'wait' | 'idle';
+  bubbleType?: 'tool' | 'thinking' | 'result' | 'error' | 'wait' | 'idle' | 'processing';
 }
 
 export interface OfficeAgent {

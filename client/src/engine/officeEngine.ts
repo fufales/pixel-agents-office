@@ -562,8 +562,8 @@ export class OfficeEngine {
       ch.state = 'think';
     } else if (act?.bubbleType === 'tool') {
       ch.state = 'type';      // typing away at the keyboard (back view)
-    } else if (act?.bubbleType === 'thinking') {
-      ch.state = 'think';     // pondering (back view, head tilted)
+    } else if (act?.bubbleType === 'thinking' || act?.bubbleType === 'processing') {
+      ch.state = 'think';     // pondering / 🧠 processing (back view, head tilted)
     } else if (act?.bubbleType === 'result' || act?.bubbleType === 'error') {
       ch.state = 'sit';
     } else {
@@ -1323,6 +1323,39 @@ export class OfficeEngine {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(bubble.text, bx, by - chh / 2 + 2);
+      } else if (bubble.type === 'processing') {
+        // 🧠 Brain emoji with pulse animation — LLM thinking/streaming
+        const pulse = 1 + 0.3 * Math.sin(this.time * 4.2 + bubble.floatOffset);
+        const glow = 0.3 + 0.2 * Math.sin(this.time * 3.5 + bubble.floatOffset);
+        const brainSize = 28 * pulse;
+        // Glow circle behind brain
+        ctx.fillStyle = `rgba(139, 92, 246, ${glow})`;
+        ctx.beginPath();
+        ctx.arc(bx, by - brainSize / 2 - 6, brainSize / 2 + 8, 0, Math.PI * 2);
+        ctx.fill();
+        // Brain emoji
+        ctx.font = `${brainSize}px "Segoe UI Emoji", "Apple Color Emoji", sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('🧠', bx, by - brainSize / 2 - 6);
+        // "Thinking…" text below
+        ctx.font = '10px Inter, sans-serif';
+        ctx.fillStyle = '#c4b5fd';
+        ctx.fillText('Thinking…', bx, by + 4);
+        // Orbiting dots
+        for (let i = 0; i < 3; i++) {
+          const angle = this.time * 2 + i * (Math.PI * 2 / 3);
+          const or = brainSize / 2 + 14;
+          const ox = bx + Math.cos(angle) * or;
+          const oy = by - brainSize / 2 - 6 + Math.sin(angle) * or;
+          const dp = 0.3 + 0.5 * Math.abs(Math.sin(this.time * 3 + i * 1.5));
+          ctx.globalAlpha = alpha * dp;
+          ctx.fillStyle = '#a78bfa';
+          ctx.beginPath();
+          ctx.arc(ox, oy, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = alpha;
       } else if (bubble.type === 'thinking' || bubble.type === 'idle') {
         // thought cloud: rounded pill + tail circles
         this.roundRect(ctx, bx - bw / 2, by - bh, bw, bh, 12);
