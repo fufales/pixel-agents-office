@@ -20,7 +20,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3400;
 const GATEWAY_WS = process.env.GATEWAY_WS || 'ws://127.0.0.1:18789';
 
-// ─── Gateway token: prefer openclaw.json config (env can be stale after restarts) ───
+// ─── Gateway token: *** openclaw.json config only. Never env: env vars are
+// visible to every process via /proc/*/environ (argv via ps aux). ───
 function readGatewayToken() {
   const candidates = [
     '/home/node/.openclaw/openclaw.json',
@@ -35,17 +36,15 @@ function readGatewayToken() {
       }
     } catch { /* try next */ }
   }
-  // Fallback: env (less reliable)
-  return process.env.OPENCLAW_GATEWAY_TOKEN || process.env.GATEWAY_TOKEN || null;
+  return null; // No env fallback: token only from the config file
 }
 const GATEWAY_TOKEN = readGatewayToken();
 if (!GATEWAY_TOKEN) {
   console.warn('[pixel-agents] WARNING: no gateway token found; WS proxy will fail auth');
 }
 
-// ─── Read-only method allowlist ───
+// ─── Read-only method allowlist (browser-facing; 'connect' is server-only) ───
 const ALLOWED_METHODS = new Set([
-  'connect',
   'agents.list',
   'sessions.list',
   'sessions.subscribe',
@@ -63,28 +62,57 @@ const ALLOWED_METHODS = new Set([
 const app = express();
 const server = createServer(app);
 
+// Security headers (defense in depth; CSP blocks injected scripts)
+app.use((_req, res, next) => {
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  res.removeHeader('X-Powered-By');
+  next();
+});
+
 // Static client (production build)
 const distDir = join(__dirname, '../client/dist');
 app.use('/pixel-agents', express.static(distDir, { index: 'index.html' }));
 app.get('/pixel-agents/health', (_req, res) => res.json({ ok: true, ts: Date.now() }));
 
-// SPA fallback for the base path
+// SPA fallback for the base path (generic 503: no internal build paths leaked)
 app.get('/pixel-agents/*', (_req, res) => {
   const index = join(distDir, 'index.html');
   if (existsSync(index)) res.sendFile(index);
-  else res.status(503).send('Client not built yet — run `npm run build -w client`');
+  else res.status(503).send('Service temporarily unavailable');
 });
 
 // ─── Browser-facing WebSocket server ───
 const wss = new WebSocketServer({ noServer: true });
 
+// Origin allowlist: only the public tunnel host, localhost dev, and same-origin
+function isTrustedOrigin(origin) {
+  if (!origin) return true; // non-browser clients (curl/ws CLI) have no Origin header
+  try {
+    const u = new URL(origin);
+    const host = u.hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host.endsWith('.klooid.com');
+  } catch {
+    return false;
+  }
+}
+
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://localhost');
-  if (url.pathname === '/pixel-agents/ws' || url.pathname === '/ws') {
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
-  } else {
+  if (url.pathname !== '/pixel-agents/ws' && url.pathname !== '/ws') {
     socket.destroy();
+    return;
   }
+  // Reject cross-site WebSocket hijacking (CSWSH)
+  if (!isTrustedOrigin(req.headers.origin)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
 // ─── Gateway connection (single upstream, multiplexed) ───
@@ -180,26 +208,6 @@ function connectGateway() {
     }
   });
 
-  ws.on('message', (data) => {
-    let msg;
-    try { msg = JSON.parse(data.toString()); } catch { return; }
-    if (msg.type === 'res' && msg.id) {
-      const p = pending.get(msg.id);
-      if (p) {
-        clearTimeout(p.timer);
-        pending.delete(msg.id);
-        if (msg.error) p.reject(new Error(msg.error.message || 'gateway error'));
-        else p.resolve(msg);
-      }
-    } else if (msg.type === 'event') {
-      // Broadcast event to all browser sockets
-      const payload = JSON.stringify(msg);
-      for (const sock of listeners) {
-        if (sock.readyState === WebSocket.OPEN) sock.send(payload);
-      }
-    }
-  });
-
   ws.on('close', () => {
     console.warn('[pixel-agents] gateway connection closed; retrying in 3s');
     gw = null;
@@ -234,7 +242,8 @@ function sendRaw(frame) {
 
 /**
  * Relay a browser request to the gateway.
- * Enforces: method must be in allowlist; id must be a string.
+ * Enforces: method must be in allowlist; id must be a string; generic errors
+ * (gateway error text is never forwarded verbatim — may contain internal info).
  */
 function relay(sock, frame) {
   if (!frame || frame.type !== 'req') return;
@@ -243,7 +252,7 @@ function relay(sock, frame) {
     sock.send(JSON.stringify({
       type: 'res',
       id: frame.id ?? String(nextId++),
-      error: { code: 'FORBIDDEN', message: `method "${method}" is not allowed (read-only viewer)` }
+      error: { code: 'FORBIDDEN', message: 'method not allowed (read-only viewer)' }
     }));
     return;
   }
@@ -251,37 +260,67 @@ function relay(sock, frame) {
   const id = String(frame.id ?? nextId++);
   sendRaw({ ...frame, id }).then((res) => {
     if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(res));
-  }).catch((e) => {
+  }).catch(() => {
     if (sock.readyState === WebSocket.OPEN) {
-      sock.send(JSON.stringify({ type: 'res', id, error: { code: 'ERROR', message: e.message } }));
+      sock.send(JSON.stringify({ type: 'res', id, error: { code: 'ERROR', message: 'gateway request failed' } }));
     }
   });
 }
 
-wss.on('connection', (sock) => {
+// ─── Connection hardening: per-IP rate limit + max frame size ───
+const MAX_CONNS_PER_IP = 8;
+const MAX_FRAME_BYTES = 64 * 1024; // 64 KB
+const ipCounts = new Map();
+
+function clientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (fwd) return String(fwd).split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+wss.on('connection', (sock, req) => {
+  const ip = clientIp(req);
+  const count = (ipCounts.get(ip) || 0) + 1;
+  if (count > MAX_CONNS_PER_IP) {
+    console.warn(`[pixel-agents] connection limit exceeded for ${ip}; rejecting`);
+    sock.close(1008, 'too many connections');
+    return;
+  }
+  ipCounts.set(ip, count);
   console.log('[pixel-agents] browser connected');
   listeners.add(sock);
 
   sock.on('message', (data) => {
+    if (data.length > MAX_FRAME_BYTES) {
+      sock.close(1009, 'frame too large');
+      return;
+    }
     let frame;
     try { frame = JSON.parse(data.toString()); } catch { return; }
     relay(sock, frame);
   });
 
-  sock.on('close', () => listeners.delete(sock));
-  sock.on('error', () => listeners.delete(sock));
+  const drop = () => {
+    listeners.delete(sock);
+    const n = (ipCounts.get(ip) || 1) - 1;
+    if (n <= 0) ipCounts.delete(ip); else ipCounts.set(ip, n);
+  };
+  sock.on('close', drop);
+  sock.on('error', drop);
 
-  // Send initial hello
+  // Send initial hello (no internal URLs/ports exposed)
   sock.send(JSON.stringify({
     type: 'event',
     event: 'pixel-agents.hello',
-    payload: { gateway: GATEWAY_WS, readOnly: true, ts: Date.now() }
+    payload: { readOnly: true, ts: Date.now() }
   }));
 });
 
 // ─── Start ───
 connectGateway();
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[pixel-agents] proxy listening on http://0.0.0.0:${PORT}`);
+// Bind loopback only: the Cloudflare tunnel (same host) reaches it via localhost.
+// 0.0.0.0 would expose the proxy to every container/host on the network.
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`[pixel-agents] proxy listening on http://127.0.0.1:${PORT}`);
   console.log(`[pixel-agents] static: ${distDir}`);
 });

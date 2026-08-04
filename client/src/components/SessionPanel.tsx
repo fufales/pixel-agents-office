@@ -1,5 +1,20 @@
 import { useOfficeStore } from '../store/officeStore';
 
+// Information-disclosure guard: never show full session keys or absolute
+// filesystem paths to anonymous viewers of the public URL.
+function truncateKey(s: string | undefined, max = 28): string | undefined {
+  if (!s) return undefined;
+  if (s.length <= max) return s;
+  return `${s.slice(0, max)}…`;
+}
+
+function basenamePath(p: string | undefined): string | undefined {
+  if (!p) return undefined;
+  const parts = p.split(/[/\\]/).filter(Boolean);
+  const name = parts[parts.length - 1] || p;
+  return truncateKey(name, 40);
+}
+
 export function SessionPanel() {
   const selected = useOfficeStore((s) => s.selectedAgent);
   const agents = useOfficeStore((s) => s.agents);
@@ -38,13 +53,13 @@ export function SessionPanel() {
       {agent.workspace && (
         <div className="session-row">
           <span className="session-label">Workspace</span>
-          <span className="session-value mono">{agent.workspace}</span>
+          <span className="session-value mono" title={agent.workspace}>{basenamePath(agent.workspace)}</span>
         </div>
       )}
       {agent.sessionKey && (
         <div className="session-row">
           <span className="session-label">Session</span>
-          <span className="session-value mono">{agent.sessionKey}</span>
+          <span className="session-value mono" title={agent.sessionKey}>{truncateKey(agent.sessionKey)}</span>
         </div>
       )}
       {agent.activity?.text && (
