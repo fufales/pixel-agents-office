@@ -210,6 +210,19 @@ export class OfficeEngine {
     this.raf = requestAnimationFrame(loop);
   }
 
+  /** Debug snapshot for E2E tests: exact character positions + lifecycle. */
+  debugSnapshot() {
+    const store = useOfficeStore.getState();
+    return [...this.chars.values()].map((ch) => ({
+      agentId: ch.agentId,
+      x: Math.round(ch.x), y: Math.round(ch.y),
+      deskIdx: ch.deskIdx, slot: ch.slot,
+      state: ch.state, walking: ch.walking,
+      arriving: ch.arriving, departing: ch.departing,
+      presence: store.agents[ch.agentId]?.presence,
+    }));
+  }
+
   /** Seat position (front of desk, facing the monitor) in pixels */
   private seatPos(desk: Desk): { x: number; y: number } {
     return { x: (desk.x + 0.6) * TILE, y: (desk.y + 1.45) * TILE };
@@ -390,20 +403,46 @@ export class OfficeEngine {
     this.monitorScroll += dt * 14;
   }
 
-  /** Assign each present agent a desk index + slot. First 8 = seated; extras = overflow. */
+  /** Persistent desk ownership: agentId -> desk index.
+   *  An agent KEEPS their desk until they leave the office; newcomers take
+   *  the lowest free desk. Prevents desk shifting (which caused two agents
+   *  to end up in the same chair when busy agents couldn't reposition). */
+  private deskOwners = new Map<string, number>();
+
+  /** Assign each present agent a desk index + slot.
+   *  Slot 0 = seated; extra claims on the same desk (only when more than
+   *  DESKS agents are present) become overflow standing slots. */
   private assignSlots(agents: OfficeAgent[]): Map<string, { desk: number; slot: number }> {
-    const store = useOfficeStore.getState();
     const map = new Map<string, { desk: number; slot: number }>();
-    const ids = new Set(agents.map((a) => a.id));
-    // Use store.order for stable assignment, but drop ids that are not present
-    // (left the office) so they never consume a desk slot.
-    const ordered = (store.order.length ? store.order : agents.map((a) => a.id))
-      .filter((id) => ids.has(id));
-    for (const a of agents) if (!ordered.includes(a.id)) ordered.push(a.id);
+    const presentIds = new Set(agents.map((a) => a.id));
     const DESKS = this.desks.length;
-    ordered.forEach((id, i) => {
-      map.set(id, { desk: i % DESKS, slot: Math.floor(i / DESKS) });
-    });
+
+    // Release desks of agents who left the office
+    for (const id of [...this.deskOwners.keys()]) {
+      if (!presentIds.has(id)) this.deskOwners.delete(id);
+    }
+
+    // Claim the lowest free desk for newcomers (existing owners keep theirs)
+    const used = new Set(this.deskOwners.values());
+    for (const a of agents) {
+      if (this.deskOwners.has(a.id)) continue;
+      let free = -1;
+      for (let d = 0; d < DESKS; d++) {
+        if (!used.has(d)) { free = d; break; }
+      }
+      if (free === -1) free = DESKS - 1; // all full → overflow on the last desk
+      this.deskOwners.set(a.id, free);
+      used.add(free);
+    }
+
+    // Build slots: first claim per desk sits, further claims stand (overflow)
+    const perDesk = new Map<number, number>();
+    for (const a of agents) {
+      const desk = this.deskOwners.get(a.id)!;
+      const slot = perDesk.get(desk) ?? 0;
+      perDesk.set(desk, slot + 1);
+      map.set(a.id, { desk, slot });
+    }
     return map;
   }
 
@@ -925,6 +964,30 @@ export class OfficeEngine {
         if (idleDur > 30_000 && now - (ch._lastForcedAction || 0) > 15_000) {
           this.forceIdleAction(ch);
           ch._lastForcedAction = now;
+        }
+      }
+    }
+
+    // 5. Seat collision sweep: nobody may share a chair. If two settled
+    //    characters overlap, the one away from their own seat walks back to it.
+    const settled = [...this.chars.values()].filter((c) =>
+      !c.walking && c.linger <= 0 && !c.conversation && !c.gathering && !c.departing);
+    for (let i = 0; i < settled.length; i++) {
+      for (let j = i + 1; j < settled.length; j++) {
+        const a = settled[i];
+        const b = settled[j];
+        if (Math.abs(a.x - b.x) >= 20 || Math.abs(a.y - b.y) >= 20) continue;
+        const seatB = this.slotPos(this.desks[b.deskIdx], b.slot);
+        const atOwnSeat = Math.abs(b.x - seatB.x) < 8 && Math.abs(b.y - seatB.y) < 8;
+        const seatA = this.slotPos(this.desks[a.deskIdx], a.slot);
+        const aAtOwnSeat = Math.abs(a.x - seatA.x) < 8 && Math.abs(a.y - seatA.y) < 8;
+        if (!b.departing && (aAtOwnSeat ? !atOwnSeat : true)) {
+          // b is the displaced one (or both displaced) — send b to their own seat
+          this.goTo(b, seatB.x, seatB.y);
+          b.breakSpot = null;
+        } else if (!a.departing) {
+          this.goTo(a, seatA.x, seatA.y);
+          a.breakSpot = null;
         }
       }
     }

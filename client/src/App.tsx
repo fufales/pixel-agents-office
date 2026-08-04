@@ -25,6 +25,8 @@ export default function App() {
     const engine = new OfficeEngine(canvas);
     engineRef.current = engine;
     engine.start();
+    // Test/debug hook: exact character positions (read-only introspection)
+    (window as any).__office = { snapshot: () => engine.debugSnapshot() };
 
     const client = new GatewayClient('/pixel-agents/ws');
     clientRef.current = client;
