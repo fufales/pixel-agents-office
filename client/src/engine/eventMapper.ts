@@ -6,6 +6,20 @@ import { useOfficeStore, OfficeAgent, AgentActivity } from '../store/officeStore
 
 const PALETTES = ['teal', 'purple', 'green', 'blue', 'red', 'orange', 'pink', 'cyan', 'lime', 'amber'];
 
+/**
+ * Sub-agent session keys look like `agent:<parent>:subagent:<uuid>` (also
+ * `:sub:`). Sub-agent events carry the PARENT's agentId, so the session key
+ * is the only way to give each spawned sub-agent its own character.
+ * Returns a unique office id like `sub:8c7af703-...` or null.
+ */
+function subAgentIdFromKey(sessionKey: string): string | null {
+  const parts = (sessionKey || '').split(':');
+  const idx = parts.findIndex((p) => p === 'subagent' || p === 'sub');
+  if (idx === -1 || idx >= parts.length - 1) return null;
+  const suffix = parts[idx + 1];
+  return suffix ? `sub:${suffix}` : null;
+}
+
 // Agent id -> palette assignment (stable per runtime)
 const paletteMap = new Map<string, string>();
 export function paletteFor(agentId: string): string {
@@ -50,13 +64,24 @@ export function processGatewayEvent(event: string, payload: any): string | null 
   // ── agent stream events (the big one) ──
   if (event === 'agent' && payload) {
     const { sessionKey, agentId, stream, data } = payload;
-    const id = agentId || (sessionKey && sessionKey.split(':')[1]);
+    // Sub-agents: unique character per spawn (parent agentId is not unique)
+    const subId = subAgentIdFromKey(sessionKey);
+    const id = subId || agentId || (sessionKey && sessionKey.split(':')[1]);
     if (!id || !data) return null;
     let agent = store.agents[id];
     if (!agent) {
       // Unknown agent doing real work → pull them into the office (fills desks).
       // New agents walk in through the door and grab a free desk.
-      store.upsertAgent({ id, name: id, emoji: '🤖', palette: paletteFor(id), presence: 'present' });
+      const title = data.title || data.taskTitle || '';
+      store.upsertAgent({
+        id,
+        name: subId ? (title.slice(0, 18) || 'sub-agent') : id,
+        emoji: subId ? '🛠️' : '🤖',
+        palette: paletteFor(id),
+        presence: 'present',
+        principal: !subId, // configured agents are permanent; subs are visitors
+        sessionKey,
+      });
       agent = useOfficeStore.getState().agents[id];
       if (!agent) return null;
     }
@@ -112,11 +137,20 @@ export function processGatewayEvent(event: string, payload: any): string | null 
   // ── session events ──
   if (event === 'session.observer' || event === 'session.changed') {
     const { sessionKey, agentId, headline, status } = payload || {};
-    const id = agentId || (sessionKey && sessionKey.split(':')[1]);
+    const subId = subAgentIdFromKey(sessionKey);
+    const id = subId || agentId || (sessionKey && sessionKey.split(':')[1]);
     if (id) {
       if (!store.agents[id]) {
         // New session for an unknown agent → welcome them into the office
-        store.upsertAgent({ id, name: id, emoji: '🤖', palette: paletteFor(id), presence: 'present' });
+        store.upsertAgent({
+          id,
+          name: subId ? 'sub-agent' : id,
+          emoji: subId ? '🛠️' : '🤖',
+          palette: paletteFor(id),
+          presence: 'present',
+          principal: !subId,
+          sessionKey,
+        });
       } else if (store.agents[id].presence === 'gone') {
         store.setPresence(id, 'present');
       }
@@ -192,6 +226,7 @@ export function hydrateAgents(agentsList: any[], sessionsList: any[]) {
       palette: paletteFor(agentId),
       desk: desk++ % DESKS,
       connected: true,
+      principal: true, // configured agents are permanent office residents
       sessionKey: session?.sessionKey,
       model: cfg?.model?.primary,
       workspace: cfg?.workspace,

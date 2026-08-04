@@ -285,3 +285,6 @@ body {
 /* Agent lifecycle: out-of-office dimming in the roster */
 .roster-item.gone { opacity: 0.35; }
 .roster-away { font-size: 9px; text-transform: uppercase; letter-spacing: 0.5px; color: #6b7280; }
+
+/* Sub-agent visitor badge in the roster */
+.roster-sub { font-size: 8px; text-transform: uppercase; letter-spacing: 0.5px; color: #f5d442; background: rgba(245, 212, 66, 0.12); border: 1px solid rgba(245, 212, 66, 0.35); border-radius: 3px; padding: 1px 3px; margin-right: 4px; }

@@ -36,7 +36,10 @@ export function HUD({ agents, connection }: { agents: OfficeAgent[]; connection:
                 {a.presence === 'gone' ? (
                   <span className="roster-away">away</span>
                 ) : (
-                  <span className={`roster-led ${a.state}`} />
+                  <>
+                    {!a.principal && <span className="roster-sub" title="sub-agent">sub</span>}
+                    <span className={`roster-led ${a.state}`} />
+                  </>
                 )}
               </div>
             ))}

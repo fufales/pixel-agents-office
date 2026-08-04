@@ -27,6 +27,7 @@ export interface OfficeAgent {
   activity: AgentActivity | null;
   lastActiveAt: number;
   presence: Presence;       // office lifecycle state
+  principal: boolean;       // configured agent (never leaves) vs sub-agent/visitor
   sessionKey?: string;
   model?: string;
   workspace?: string;
@@ -87,6 +88,7 @@ export const useOfficeStore = create<OfficeStore>((set, get) => ({
       activity: a.activity !== undefined ? a.activity : existing?.activity ?? null,
       lastActiveAt: a.lastActiveAt ?? existing?.lastActiveAt ?? Date.now(),
       presence: a.presence ?? existing?.presence ?? 'present',
+      principal: a.principal ?? existing?.principal ?? false,
       sessionKey: a.sessionKey ?? existing?.sessionKey,
       model: a.model ?? existing?.model,
       workspace: a.workspace ?? existing?.workspace,

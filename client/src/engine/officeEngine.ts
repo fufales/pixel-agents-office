@@ -220,6 +220,7 @@ export class OfficeEngine {
       state: ch.state, walking: ch.walking,
       arriving: ch.arriving, departing: ch.departing,
       presence: store.agents[ch.agentId]?.presence,
+      principal: !!store.agents[ch.agentId]?.principal,
     }));
   }
 
@@ -466,9 +467,10 @@ export class OfficeEngine {
     }
 
     // ── Lifecycle: idle too long → walk out (infinite loop: new work revives) ──
+    // Only sub-agents/visitors leave; principal agents are permanent residents.
     // No need to wait for a seated moment: the leaving block below interrupts
     // any roam/linger/conversation and heads for the door.
-    if (a.presence === 'present' && a.state === 'idle' && ch.idleSince > 0
+    if (!a.principal && a.presence === 'present' && a.state === 'idle' && ch.idleSince > 0
       && Date.now() - ch.idleSince > IDLE_EXIT_MS) {
       useOfficeStore.getState().setPresence(a.id, 'leaving');
       ch.departing = true;
